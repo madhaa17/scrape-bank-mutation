@@ -1,0 +1,376 @@
+// prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "./generated/client"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ==================== USER & AUTH ====================
+
+enum UserRole {
+  ADMIN
+  CLIENT
+}
+
+model User {
+  id       String   @id @default(uuid())
+  email    String   @unique
+  password String // hashed with bcrypt
+  name     String?
+  role     UserRole @default(CLIENT)
+  isActive Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  sessions         Session[]
+  scrapingSessions ScrapingSession[]
+
+  @@map("users")
+}
+
+model Session {
+  id           String   @id @default(uuid())
+  userId       String
+  token        String   @unique
+  refreshToken String?  @unique
+  ipAddress    String?
+  userAgent    String?
+  expiresAt    DateTime
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@map("sessions")
+}
+
+// ==================== BANK MASTER DATA ====================
+
+model Bank {
+  id      String  @id @default(uuid())
+  code    String  @unique // "BCA", "MANDIRI", "BNI", "BRI", "CIMB"
+  name    String
+  logoUrl String?
+
+  // Bank URLs
+  loginUrl String
+  baseUrl  String
+
+  // Scraping selectors & config
+  selectors Json // { username: "#user", password: "#pass", etc }
+
+  // Features supported
+  supportsBalance      Boolean @default(true)
+  supportsTransactions Boolean @default(true)
+  supportsMutation     Boolean @default(false)
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  scrapingSessions ScrapingSession[]
+
+  @@map("banks")
+}
+
+// ==================== SCRAPING SESSION (Main Flow) ====================
+
+enum SessionStatus {
+  CREATED // Session dibuat
+  BANK_SELECTED // User pilih bank
+  LAUNCHING // Browser launching
+  LAUNCHED // Browser ready
+  LOGIN_PENDING // Waiting for login
+  LOGGED_IN // Login sukses
+  SCRAPING // Sedang scraping
+  MUTATION_PENDING // Waiting for mutation
+  MUTATION_DONE // Mutation selesai
+  GENERATING_REPORT // Generating report
+  COMPLETED // All done
+  FAILED // Error occurred
+  EXPIRED // Session timeout
+}
+
+model ScrapingSession {
+  id     String  @id @default(uuid())
+  userId String
+  bankId String?
+
+  // Session state
+  status      SessionStatus @default(CREATED)
+  currentStep String? // "auth", "choose_bank", "launch", "login", "scrape", "report"
+
+  // Browser session info
+  browserSessionId String? @unique
+  cookies          Json? // Store session cookies
+
+  // Login credentials (encrypted)
+  encryptedUsername String?
+  encryptedPassword String?
+  encryptedPin      String?
+
+  // Scraping configuration
+  scrapingConfig Json? // { dateFrom, dateTo, accountNumber, etc }
+
+  // Results
+  scrapedData Json? // Store all scraped data
+  reportUrl   String? // URL to generated report
+
+  // Mutation data (if any)
+  mutationData   Json? // Data untuk mutation di web bank
+  mutationResult Json? // Result dari mutation
+
+  // Error handling
+  errorMessage String?
+  errorStep    String?
+
+  // Timing
+  expiresAt   DateTime  @default(dbgenerated("NOW() + INTERVAL '30 minutes'"))
+  startedAt   DateTime?
+  completedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bank         Bank?                @relation(fields: [bankId], references: [id], onDelete: SetNull)
+  steps        SessionStep[]
+  transactions ScrapedTransaction[]
+  balances     ScrapedBalance[]
+  mutations    BankMutation[]
+
+  @@index([userId])
+  @@index([status])
+  @@index([browserSessionId])
+  @@map("scraping_sessions")
+}
+
+// ==================== SESSION STEPS (Flow Tracking) ====================
+
+enum StepStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
+model SessionStep {
+  id                String @id @default(uuid())
+  scrapingSessionId String
+
+  stepName  String // "auth_login", "choose_bank", "launch_browser", etc
+  stepOrder Int
+  status    StepStatus @default(PENDING)
+
+  // Step data
+  inputData    Json?
+  outputData   Json?
+  errorMessage String?
+
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  scrapingSession ScrapingSession @relation(fields: [scrapingSessionId], references: [id], onDelete: Cascade)
+
+  @@index([scrapingSessionId])
+  @@index([stepOrder])
+  @@map("session_steps")
+}
+
+// ==================== SCRAPED DATA ====================
+
+model ScrapedTransaction {
+  id                String @id @default(uuid())
+  scrapingSessionId String
+
+  transactionDate DateTime
+  postingDate     DateTime?
+  description     String
+  amount          Decimal   @db.Decimal(15, 2)
+  type            String // "DEBIT", "CREDIT"
+  balance         Decimal?  @db.Decimal(15, 2)
+  referenceNumber String?
+
+  // Raw data dari scraping
+  rawData Json?
+
+  createdAt DateTime @default(now())
+
+  scrapingSession ScrapingSession @relation(fields: [scrapingSessionId], references: [id], onDelete: Cascade)
+
+  @@index([scrapingSessionId])
+  @@index([transactionDate])
+  @@map("scraped_transactions")
+}
+
+model ScrapedBalance {
+  id                String @id @default(uuid())
+  scrapingSessionId String
+
+  accountNumber    String?
+  accountName      String?
+  balance          Decimal  @db.Decimal(15, 2)
+  availableBalance Decimal? @db.Decimal(15, 2)
+  currency         String   @default("IDR")
+
+  scrapedAt DateTime @default(now())
+
+  scrapingSession ScrapingSession @relation(fields: [scrapingSessionId], references: [id], onDelete: Cascade)
+
+  @@index([scrapingSessionId])
+  @@map("scraped_balances")
+}
+
+// ==================== BANK MUTATION ====================
+
+enum MutationType {
+  TRANSFER
+  PAYMENT
+  TOPUP
+  OTHER
+}
+
+enum MutationStatus {
+  PENDING
+  PROCESSING
+  SUCCESS
+  FAILED
+}
+
+model BankMutation {
+  id                String @id @default(uuid())
+  scrapingSessionId String
+
+  type   MutationType
+  status MutationStatus @default(PENDING)
+
+  // Mutation details
+  fromAccount     String?
+  toAccount       String?
+  toBankCode      String?
+  toAccountName   String?
+  amount          Decimal @db.Decimal(15, 2)
+  description     String?
+  referenceNumber String?
+
+  // OTP / Security
+  otpRequired Boolean @default(false)
+  otpCode     String?
+
+  // Result
+  transactionId String? // ID dari bank
+  receiptUrl    String?
+  errorMessage  String?
+
+  // Timing
+  submittedAt DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  scrapingSession ScrapingSession @relation(fields: [scrapingSessionId], references: [id], onDelete: Cascade)
+
+  @@index([scrapingSessionId])
+  @@index([status])
+  @@map("bank_mutations")
+}
+
+// ==================== REPORT ====================
+
+enum ReportFormat {
+  PDF
+  EXCEL
+  CSV
+  JSON
+}
+
+model Report {
+  id                String @id @default(uuid())
+  scrapingSessionId String @unique
+
+  format   ReportFormat @default(PDF)
+  fileUrl  String? // URL to generated file
+  fileName String?
+  fileSize Int? // in bytes
+
+  // Report content summary
+  summary Json? // { totalTransactions, totalDebit, totalCredit, etc }
+
+  generatedAt DateTime  @default(now())
+  expiresAt   DateTime? // Report expiry
+
+  @@index([scrapingSessionId])
+  @@map("reports")
+}
+
+// ==================== ACTIVITY LOG ====================
+
+model ActivityLog {
+  id        String  @id @default(uuid())
+  userId    String?
+  sessionId String?
+
+  action    String // "login", "select_bank", "start_scraping", "mutation", etc
+  resource  String? // "user", "session", "bank", etc
+  details   Json?
+  ipAddress String?
+  userAgent String?
+
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([sessionId])
+  @@index([createdAt])
+  @@map("activity_logs")
+}
+
+// ==================== WEBHOOK NOTIFICATIONS ====================
+
+model WebhookConfig {
+  id     String @id @default(uuid())
+  userId String
+
+  url      String
+  events   String[] // ["session.completed", "mutation.success", "scraping.failed"]
+  secret   String // For HMAC signature
+  isActive Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@map("webhook_configs")
+}
+
+model WebhookEvent {
+  id        String  @id @default(uuid())
+  webhookId String?
+
+  event     String
+  payload   Json
+  signature String?
+
+  // Delivery status
+  attempts    Int       @default(0)
+  lastAttempt DateTime?
+  delivered   Boolean   @default(false)
+  response    String?
+  statusCode  Int?
+
+  createdAt DateTime @default(now())
+
+  @@index([webhookId])
+  @@index([delivered])
+  @@map("webhook_events")
+}
